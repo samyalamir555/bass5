@@ -31,6 +31,20 @@ const categoryRoutes = new Map([
   ['131', 'tasbih'],
 ])
 
+categoryRoutes.clear()
+for (const [number, slug] of Object.entries({
+  1: 'wake-up', 8: 'ablution', 9: 'ablution', 10: 'home', 11: 'home',
+  12: 'mosque', 13: 'mosque', 14: 'mosque', 15: 'prayer', 16: 'prayer',
+  17: 'prayer', 18: 'prayer', 19: 'prayer', 20: 'prayer', 21: 'prayer',
+  22: 'prayer', 23: 'prayer', 24: 'prayer', 25: 'after-prayer', 26: 'prayer',
+  28: 'sleep', 29: 'sleep', 30: 'sleep', 31: 'sleep', 32: 'prayer', 33: 'after-prayer',
+  44: 'istighfar', 45: 'ruqyah', 69: 'food', 70: 'food', 71: 'food', 72: 'food',
+  88: 'protection', 92: 'protection', 95: 'travel', 96: 'travel', 97: 'travel',
+  98: 'travel', 99: 'travel', 100: 'travel', 101: 'travel', 102: 'travel',
+  103: 'travel', 104: 'travel', 105: 'travel', 125: 'protection', 128: 'ruqyah',
+  129: 'istighfar', 130: 'tasbih', 131: 'tasbih',
+})) categoryRoutes.set(number, slug)
+
 function normalizeArabic(value) {
   return value.normalize('NFKC')
     .replace(/[\u064B-\u065F\u0670\u06D6-\u06ED]/g, '')
@@ -44,6 +58,15 @@ function normalizeArabic(value) {
     .trim()
 }
 
+function getCategorySlug(sourceNumber, item) {
+  if (sourceNumber !== '27') return categoryRoutes.get(sourceNumber) ?? null
+
+  const text = normalizeArabic(`${item.title?.ar ?? ''} ${item.ar?.text ?? item.ar?.body ?? ''}`)
+  const mentionsMorning = text.includes('اصبح') || text.includes('صبح')
+  const mentionsEvening = text.includes('امس')
+  return mentionsEvening && !mentionsMorning ? 'evening' : 'morning'
+}
+
 function stripHtml(value) {
   return typeof value === 'string' ? value.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim() : ''
 }
@@ -52,6 +75,26 @@ function extractSourceReference(item) {
   const body = item.en?.body ?? ''
   const match = body.match(/<span[^>]*class=["'][^"']*hisn_english_reference[^"']*["'][^>]*>([\s\S]*?)<\/span>/i)
   return stripHtml(match?.[1] ?? '')
+}
+
+function shortSource(source) {
+  const rules = [
+    [/Sahih al-Bukhari\s+(\d+)/i, 'البخاري $1'],
+    [/Sahih Muslim\s+(\d+)/i, 'مسلم $1'],
+    [/Sunan Abi Dawud\s+(\d+)/i, 'أبو داود $1'],
+    [/(?:Sunan al-Tirmidhi|Jami.? at-Tirmidhi)\s+(\d+)/i, 'الترمذي $1'],
+    [/Sunan an-Nasa.?i\s+(\d+)/i, 'النسائي $1'],
+    [/Sunan Ibn Majah\s+(\d+)/i, 'ابن ماجه $1'],
+    [/Quran\s+(\d+:\d+)/i, 'القرآن $1'],
+  ]
+  for (const [pattern, label] of rules) {
+    if (pattern.test(source)) return source.replace(pattern, label)
+  }
+  if (/Al-Bukhari.*\bMuslim\b|\bMuslim\b.*Al-Bukhari/i.test(source)) return 'البخاري ومسلم'
+  if (/\b(?:Al-)?Bukhari\b/i.test(source)) return 'البخاري'
+  if (/\bMuslim\b/i.test(source)) return 'مسلم'
+  if (/\b(?:Al-Ikhlas|Al-Falaq|An-Nas|Quran)\b/i.test(source)) return 'القرآن الكريم'
+  return 'حصن المسلم'
 }
 
 function extractGrade(source) {
@@ -127,10 +170,11 @@ async function main() {
       `INSERT INTO public.adhkar_categories (slug, label, group_slug, group_label, sort_order, is_active, updated_at)
        VALUES ($1, $2, $3, $4, $5, true, now())
        ON CONFLICT (slug) DO UPDATE SET label = EXCLUDED.label, group_slug = EXCLUDED.group_slug,
-       group_label = EXCLUDED.group_label, sort_order = EXCLUDED.sort_order, updated_at = now()`,
+       group_label = EXCLUDED.group_label, sort_order = EXCLUDED.sort_order, is_active = true, updated_at = now()`,
       [category.slug, category.label, category.groupSlug, category.groupLabel, category.sortOrder],
     )
   }
+  await pool.query('UPDATE public.adhkar_categories SET is_active = false, updated_at = now() WHERE slug <> ALL($1::text[])', [catalog.map(category => category.slug)])
 
   const sourceCategories = sourceIndex.categories ?? []
   const fetched = new Array(sourceCategories.length)
@@ -146,26 +190,17 @@ async function main() {
   const categoryMetadata = new Map()
   sourceCategories.forEach((sourceCategory, index) => {
     const number = String(sourceCategory.number)
-    const mappedSlug = categoryRoutes.get(number)
-    const mapped = mappedSlug ? categoryBySlug.get(mappedSlug) : null
-    const slug = mapped?.slug ?? `hisn-${number}`
-    let targetCategory = categoryMetadata.get(slug)
-    if (!targetCategory) {
-      const groupSlug = mapped?.groupSlug ?? (/دعاء|الدعاء/.test(sourceCategory.ar) ? 'duas' : 'life')
-      targetCategory = {
-        slug,
-        label: mapped?.label ?? sourceCategory.ar,
-        groupSlug,
-        groupLabel: mapped?.groupLabel ?? (groupSlug === 'duas' ? 'قسم الأدعية' : 'أذكار مواقف الحياة اليومية'),
-        sortOrder: mapped?.sortOrder ?? 1000 + Number(number),
-        sourceNumber: mapped ? null : number,
-        entries: [],
+    for (const item of fetched[index]?.duas ?? []) {
+      const slug = getCategorySlug(number, item)
+      const mapped = slug ? categoryBySlug.get(slug) : null
+      if (!mapped) continue
+
+      let targetCategory = categoryMetadata.get(slug)
+      if (!targetCategory) {
+        targetCategory = { ...mapped, sourceNumber: null, entries: [] }
+        categoryMetadata.set(slug, targetCategory)
       }
-      categoryMetadata.set(slug, targetCategory)
-    }
-    const data = fetched[index]
-    if (data?.duas) {
-      targetCategory.entries.push(...data.duas.map(item => ({ ...item, sourceCategoryNumber: number })))
+      targetCategory.entries.push({ ...item, sourceCategoryNumber: number })
     }
   })
 
@@ -187,7 +222,9 @@ async function main() {
   let skipped = 0
   const sortedCategories = [...categoryMetadata.values()].sort((a, b) => a.sortOrder - b.sortOrder || a.slug.localeCompare(b.slug))
   for (const category of sortedCategories) {
+    let categoryImported = 0
     for (const [index, item] of (category.entries ?? []).entries()) {
+      if (categoryImported >= 50) break
       const arabicText = stripHtml(item.ar?.text ?? item.ar?.body)
       const plainText = normalizeArabic(arabicText)
       if (!arabicText || !plainText) { skipped++; continue }
@@ -195,8 +232,8 @@ async function main() {
       if (uniqueContent.has(hash)) { skipped++; continue }
       uniqueContent.add(hash)
       const primarySource = stripHtml(item.source?.ar ?? item.source?.en ?? '') || extractSourceReference(item)
-      const source = primarySource ? `حصن المسلم · ${primarySource}` : `حصن المسلم · ${category.label} · ${item.number ?? index + 1}`
-      const sourceRefUrl = sourceUrl(source, item.slug, item.sourceCategoryNumber ?? category.sourceNumber)
+      const source = shortSource(primarySource)
+      const sourceRefUrl = sourceUrl(primarySource, item.slug, item.sourceCategoryNumber ?? category.sourceNumber)
       const itemType = /دعاء|الدعاء/.test(category.label) || category.groupSlug === 'duas' ? 'dua' : 'dhikr'
       const title = stripHtml(item.title?.ar) || `${category.label} · ${item.number ?? index + 1}`
       const repeatCount = Number.isInteger(item.repeatCount) && item.repeatCount > 0 && item.repeatCount <= 1000 ? item.repeatCount : null
@@ -217,12 +254,14 @@ async function main() {
            updated_at = now()`,
         [id, `hisn:${hash}`, category.slug, itemType, title.slice(0, 160), arabicText.slice(0, 20000), plainText.slice(0, 20000), repeatCount, source.slice(0, 240), sourceRefUrl, hadithGrade, virtue?.slice(0, 4000) ?? null, status, index],
       )
-      if (result.rowCount) imported++
-      else skipped++
+      if (result.rowCount) {
+        imported++
+        categoryImported++
+      } else skipped++
     }
   }
 
-  console.log(JSON.stringify({ categories: catalog.length + categoryMetadata.size, imported, skipped, failures }, null, 2))
+  console.log(JSON.stringify({ categories: catalog.length, imported, skipped, failures }, null, 2))
   if (imported === 0) throw new Error('No new source entries were imported.')
 }
 
